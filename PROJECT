@@ -1,0 +1,9 @@
+The UPI Expense & Split Ledger is a lightweight Python FinTech project designed to track shared Indian Rupee (INR) expenses across UPI, card, or cash payments, split bills accurately among group members, and calculate minimal settlement transfers. It uses Python's built-in sqlite3 for relational data storage and decimal for exact monetary conversions without floating-point rounding drift.  
+​How It Works
+​Exact Money Representation: Incoming rupee amounts are converted into integer paise via to_paise() using Decimal and ROUND_HALF_UP, while format_inr() formats paise back into Indian Rupee strings (such as ₹1,450.00).  
+​Database Schema (LedgerDB): Initializes three SQLite tables (users, expenses, and expense_splits) with foreign keys, check constraints, and transactional writes (with self.conn:) so expenses and split rows stay consistent.  
+​Equal Split & Remainder Handling: add_equal_expense() deduplicates participants, computes each member's base paise share using divmod(), and distributes any leftover paise (1 paise each) to the first remainder participants so individual shares always equal the total bill.  
+​Net Balances & Debt Settlement: get_net_balances() adds what each user paid and subtracts their split shares to compute net balances (positive means owed money; negative means owing money), and settle_up() uses a two-pointer greedy algorithm on sorted debtors and creditors to suggest minimal settlement transfers.  
+​Files in the Package
+​ledger.py — Contains the paise/INR helpers, LedgerDB class, and a run_demo() sample scenario with three users (Rohan, Ananya, and Kabir) and two shared expenses (Dinner at Indiranagar and Cab to Airport).  
+​README.md — Summarizes features and how to run python ledger.py.  
