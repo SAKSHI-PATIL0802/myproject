@@ -1,0 +1,203 @@
+import sqlite3
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Dict, List, Tuple
+
+
+def to_paise(amount: str | int | float | Decimal) -> int:
+    """Convert INR amount into integer paise using exact Decimal rounding."""
+    dec = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return int(dec * 100)
+
+
+def format_inr(paise: int) -> str:
+    """Format integer paise as Indian Rupees."""
+    sign = "-" if paise < 0 else ""
+    abs_paise = abs(paise)
+    rupees = abs_paise // 100
+    rem_paise = abs_paise % 100
+    return f"{sign}₹{rupees:,}.{rem_paise:02d}"
+
+
+class LedgerDB:
+    def __init__(self, db_path: str = "ledger.db") -> None:
+        self.conn = sqlite3.connect(db_path)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    upi_id TEXT
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expenses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    total_paise INTEGER NOT NULL CHECK(total_paise > 0),
+                    paid_by INTEGER NOT NULL REFERENCES users(id),
+                    payment_mode TEXT NOT NULL DEFAULT 'UPI',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expense_splits (
+                    expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    share_paise INTEGER NOT NULL CHECK(share_paise >= 0),
+                    PRIMARY KEY (expense_id, user_id)
+                )
+                """
+            )
+
+    def add_user(self, name: str, upi_id: str | None = None) -> int:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO users (name, upi_id) VALUES (?, ?)",
+                (name.strip(), upi_id.strip() if upi_id else None),
+            )
+            row = self.conn.execute(
+                "SELECT id FROM users WHERE name = ?", (name.strip(),)
+            ).fetchone()
+            return int(row["id"])
+
+    def add_equal_expense(
+        self,
+        title: str,
+        amount_inr: str | float | Decimal,
+        payer_name: str,
+        participant_names: List[str],
+        payment_mode: str = "UPI",
+    ) -> int:
+        """Split an expense equally while preserving exact paise sum."""
+        if not participant_names:
+            raise ValueError("At least one participant is required.")
+
+        total_paise = to_paise(amount_inr)
+        payer_id = self.add_user(payer_name)
+        participant_ids = [self.add_user(name) for name in participant_names]
+
+        # Deduplicate while preserving order
+        unique_ids = list(dict.fromkeys(participant_ids))
+        count = len(unique_ids)
+        base_share, remainder = divmod(total_paise, count)
+
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT INTO expenses (title, total_paise, paid_by, payment_mode)
+                VALUES (?, ?, ?, ?)
+                """,
+                (title.strip(), total_paise, payer_id, payment_mode.upper()),
+            )
+            expense_id = int(cur.lastrowid)
+
+            for idx, uid in enumerate(unique_ids):
+                # Distribute remainder paise (1p each) to first `remainder` members
+                share = base_share + (1 if idx < remainder else 0)
+                self.conn.execute(
+                    """
+                    INSERT INTO expense_splits (expense_id, user_id, share_paise)
+                    VALUES (?, ?, ?)
+                    """,
+                    (expense_id, uid, share),
+                )
+
+        return expense_id
+
+    def get_net_balances(self) -> Dict[str, int]:
+        """
+        Return net balance (in paise) per user:
+        Positive = owed money, Negative = owes money.
+        """
+        users = {
+            int(r["id"]): r["name"]
+            for r in self.conn.execute("SELECT id, name FROM users").fetchall()
+        }
+        balances: Dict[int, int] = {uid: 0 for uid in users}
+
+        for row in self.conn.execute("SELECT paid_by, total_paise FROM expenses").fetchall():
+            balances[int(row["paid_by"])] += int(row["total_paise"])
+
+        for row in self.conn.execute("SELECT user_id, share_paise FROM expense_splits").fetchall():
+            balances[int(row["user_id"])] -= int(row["share_paise"])
+
+        return {users[uid]: bal for uid, bal in balances.items()}
+
+    def settle_up(self) -> List[Tuple[str, str, int]]:
+        """Greedy two-pointer settlement: returns (debtor, creditor, paise)."""
+        net = self.get_net_balances()
+        debtors = [[name, -bal] for name, bal in net.items() if bal < 0]
+        creditors = [[name, bal] for name, bal in net.items() if bal > 0]
+
+        debtors.sort(key=lambda x: x[1], reverse=True)
+        creditors.sort(key=lambda x: x[1], reverse=True)
+
+        transfers: List[Tuple[str, str, int]] = []
+        i = j = 0
+        while i < len(debtors) and j < len(creditors):
+            debtor_name, debt_amt = debtors[i]
+            creditor_name, cred_amt = creditors[j]
+            settled = min(debt_amt, cred_amt)
+
+            if settled > 0:
+                transfers.append((debtor_name, creditor_name, settled))
+
+            debtors[i][1] -= settled
+            creditors[j][1] -= settled
+
+            if debtors[i][1] == 0:
+                i += 1
+            if creditors[j][1] == 0:
+                j += 1
+
+        return transfers
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+def run_demo() -> None:
+    db = LedgerDB(":memory:")
+
+    db.add_user("Rohan", "rohan@okicici")
+    db.add_user("Ananya", "ananya@okaxis")
+    db.add_user("Kabir", "kabir@ybl")
+
+    db.add_equal_expense(
+        title="Dinner at Indiranagar",
+        amount_inr="1450.00",
+        payer_name="Rohan",
+        participant_names=["Rohan", "Ananya", "Kabir"],
+        payment_mode="UPI",
+    )
+    db.add_equal_expense(
+        title="Cab to Airport",
+        amount_inr="800.00",
+        payer_name="Ananya",
+        participant_names=["Rohan", "Ananya", "Kabir"],
+        payment_mode="UPI",
+    )
+
+    print("=== Net Balances ===")
+    for name, bal in db.get_net_balances().items():
+        status = "gets back" if bal > 0 else ("owes" if bal < 0 else "settled")
+        print(f"{name:8s}: {status:9s} {format_inr(abs(bal))}")
+
+    print("\n=== Suggested UPI Settlements ===")
+    for debtor, creditor, paise in db.settle_up():
+        print(f"{debtor} -> pays {creditor}: {format_inr(paise)}")
+
+    db.close()
+
+
+if __name__ == "__main__":
+    run_demo()
